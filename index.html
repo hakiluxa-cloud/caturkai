@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Game Catur (vs Bot)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: 'Segoe UI', Arial, sans-serif;
+    background: #2c2c2c;
+    color: #f0f0f0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 20px;
+  }
+
+  h1 { margin-bottom: 10px; }
+
+  #status {
+    margin: 12px 0;
+    font-size: 1.2rem;
+    font-weight: bold;
+    min-height: 1.5em;
+    text-align: center;
+  }
+
+  #board {
+    display: grid;
+    grid-template-columns: repeat(8, 60px);
+    grid-template-rows: repeat(8, 60px);
+    border: 4px solid #444;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    position: relative;
+  }
+
+  .square {
+    width: 60px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 42px;
+    cursor: pointer;
+    user-select: none;
+    position: relative;
+  }
+
+  .light { background: #f0d9b5; }
+  .dark  { background: #b58863; }
+
+  .square { transition: background-color 0.15s ease; }
+
+  .square.selected { background: #7fc97f !important; }
+
+  .square.move::after {
+    content: '';
+    position: absolute;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: rgba(0,0,0,0.25);
+    animation: pop 0.2s ease;
+  }
+  .square.capture::after {
+    content: '';
+    position: absolute;
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    border: 4px solid rgba(200,0,0,0.5);
+    animation: pop 0.2s ease;
+  }
+
+  .square.check { background: #ff6b6b !important; }
+
+  .piece-white { color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000; }
+  .piece-black { color: #000;text-shadow: 0 0 2px #fff; }
+
+  .floating-piece {
+    position: absolute;
+    width: 60px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 42px;
+    pointer-events: none;
+    z-index: 100;
+    transition: transform 0.25s ease;
+  }
+
+  @keyframes pop {
+    from { transform: scale(0); opacity: 0; }
+    to   { transform: scale(1); opacity: 1; }
+  }
+
+  button {
+    margin-top: 16px;
+    padding: 10px 20px;
+    font-size: 1rem;
+    border: none;
+    border-radius: 6px;
+    background: #4a90d9;
+    color: white;
+    cursor: pointer;
+  }
+  button:hover { background: #357ab8; }
+</style>
+</head>
+<body>
+  <h1>♟️ Game Catur — Lawan Bot</h1>
+  <div id="status">Giliran: Putih</div>
+  <div id="board"></div>
+  <button id="reset">Mulai Ulang</button>
+
+<script>
+const boardEl  = document.getElementById('board');
+const statusEl = document.getElementById('status');
+const resetBtn = document.getElementById('reset');
+
+const PIECES = {
+  K:'♔', Q:'♕', R:'♖', B:'♗', N:'♘', P:'♙',
+  k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟'
+};
+
+const START = [
+  ['r','n','b','q','k','b','n','r'],
+  ['p','p','p','p','p','p','p','p'],
+  ['','','','','','','',''],
+  ['','','','','','','',''],
+  ['','','','','','','',''],
+  ['','','','','','','',''],
+  ['P','P','P','P','P','P','P','P'],
+  ['R','N','B','Q','K','B','N','R']
+];
+
+let board, turn, selected, legalMoves, gameOver;
+let busy = false;
+
+const isWhite  = p => p && p === p.toUpperCase();
+const colorOf  = p => p ? (isWhite(p) ? 'w' : 'b') : null;
+const inBounds = (r,c) => r>=0 && r<8 && c>=0 && c<8;
+const cloneBoard = b => b.map(row => row.slice());
+
+let audioCtx = null;
+function initAudio(){
+  if(!audioCtx){
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}
+function beep(freq, durasi=0.12, tipe='sine', volume=0.2){
+  if(!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = tipe;
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(volume, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + durasi);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + durasi);
+}
+const sndMove    = () => beep(440, 0.10, 'sine', 0.18);
+const sndCapture = () => { beep(300, 0.12, 'square', 0.18); setTimeout(()=>beep(200,0.12,'square',0.15),60); };
+const sndCheck   = () => { beep(660, 0.15, 'triangle', 0.22); setTimeout(()=>beep(880,0.15,'triangle',0.2),120); };
+const sndMate    = () => { beep(523,0.2,'sine',0.25); setTimeout(()=>beep(392,0.2,'sine',0.25),180); setTimeout(()=>beep(262,0.4,'sine',0.25),360); };
+
+function pseudoMoves(b, r, c){
+  const piece = b[r][c];
+  if(!piece) return [];
+  const color = colorOf(piece);
+  const type  = piece.toLowerCase();
+  const moves = [];
+
+  const enemy = (nr,nc) => b[nr][nc] && colorOf(b[nr][nc]) !== color;
+  const empty = (nr,nc) => !b[nr][nc];
+
+  const slide = (dirs) => {
+    for(const [dr,dc] of dirs){
+      let nr=r+dr, nc=c+dc;
+      while(inBounds(nr,nc)){
+        if(empty(nr,nc)) moves.push([nr,nc]);
+        else { if(enemy(nr,nc)) moves.push([nr,nc]); break; }
+        nr+=dr; nc+=dc;
+      }
+    }
+  };
+
+  if(type==='p'){
+    const dir = color==='w' ? -1 : 1;
+    const startRow = color==='w' ? 6 : 1;
+    if(inBounds(r+dir,c) && empty(r+dir,c)){
+      moves.push([r+dir,c]);
+      if(r===startRow && empty(r+2*dir,c)) moves.push([r+2*dir,c]);
+    }
+    for(const dc of [-1,1]){
+      const nr=r+dir, nc=c+dc;
+      if(inBounds(nr,nc) && enemy(nr,nc)) moves.push([nr,nc]);
+    }
+  }
+  else if(type==='n'){
+    const jumps = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+    for(const [dr,dc] of jumps){
+      const nr=r+dr, nc=c+dc;
+      if(inBounds(nr,nc) && (empty(nr,nc)||enemy(nr,nc))) moves.push([nr,nc]);
+    }
+  }
+  else if(type==='b'){
+    slide([[-1,-1],[-1,1],[1,-1],[1,1]]);
+  }
+  else if(type==='r'){
+    slide([[-1,0],[1,0],[0,-1],[0,1]]);
+  }
+  else if(type==='q'){
+    slide([[-1,-1],[-1,1],[1,-1],[1,1],[-1,0],[1,0],[0,-1],[0,1]]);
+  }
+  else if(type==='k'){
+    for(let dr=-1;dr<=1;dr++){
+      for(let dc=-1;dc<=1;dc++){
+        if(dr===0&&dc===0) continue;
+        const nr=r+dr, nc=c+dc;
+        if(inBounds(nr,nc) && (empty(nr,nc)||enemy(nr,nc))) moves.push([nr,nc]);
+      }
+    }
+  }
+  return moves;
+}
+
+function findKing(b, color){
+  const king = color==='w' ? 'K' : 'k';
+  for(let r=0;r<8;r++)
+    for(let c=0;c<8;c++)
+      if(b[r][c]===king) return [r,c];
+  return null;
+}
+
+function isAttacked(b, r, c, byColor){
+  for(let i=0;i<8;i++){
+    for(let j=0;j<8;j++){
+      if(b[i][j] && colorOf(b[i][j])===byColor){
+        const m = pseudoMoves(b,i,j);
+        if(m.some(([mr,mc]) => mr===r && mc===c)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function inCheck(b, color){
+  const kpos = findKing(b, color);
+  if(!kpos) return false;
+  return isAttacked(b, kpos[0], kpos[1], color==='w'?'b':'w');
+}
+
+function legalMovesFor(b, r, c){
+  const piece = b[r][c];
+  if(!piece) return [];
+  const color = colorOf(piece);
+  return pseudoMoves(b,r,c).filter(([nr,nc])=>{
+    const test = cloneBoard(b);
+    test[nr][nc] = test[r][c];
+    test[r][c] = '';
+    if(test[nr][nc].toLowerCase()==='p' && (nr===0||nr===7)){
+      test[nr][nc] = color==='w' ? 'Q' : 'q';
+    }
+    return !inCheck(test, color);
+  });
+}
+
+function allLegalMoves(b, color){
+  const all = [];
+  for(let r=0;r<8;r++){
+    for(let c=0;c<8;c++){
+      if(b[r][c] && colorOf(b[r][c])===color){
+        for(const [nr,nc] of legalMovesFor(b,r,c)){
+          all.push({from:[r,c], to:[nr,nc]});
+        }
+      }
+    }
+  }
+  return all;
+}
+
+const NILAI = { p:100, n:320, b:330, r:500, q:900, k:20000 };
+
+function evaluasi(b){
+  let skor = 0;
+  for(let r=0;r<8;r++){
+    for(let c=0;c<8;c++){
+      const p=b[r][c];
+      if(!p) continue;
+      const v = NILAI[p.toLowerCase()] || 0;
+      skor += colorOf(p)==='b' ? v : -v;
+    }
+  }
+  return skor;
+}
+
+function langkahBot(){
+  const moves = allLegalMoves(board, 'b');
+  if(moves.length===0) return null;
+
+  let terbaik = null, skorTerbaik = -Infinity;
+  for(const mv of moves){
+    const test = cloneBoard(board);
+    const [fr,fc] = mv.from, [tr,tc] = mv.to;
+    test[tr][tc] = test[fr][fc];
+    test[fr][fc] = '';
+    if(test[tr][tc].toLowerCase()==='p' && tr===7) test[tr][tc]='q';
+
+    let skor = evaluasi(test);
+    if(inCheck(test,'w')) skor += 50;
+    skor += Math.random()*10;
+
+    if(skor > skorTerbaik){ skorTerbaik = skor; terbaik = mv; }
+  }
+  return terbaik;
+}
+
+function render(){
+  boardEl.innerHTML = '';
+  const checkColor = inCheck(board, turn) ? turn : null;
+  const kpos = checkColor ? findKing(board, checkColor) : null;
+
+  for(let r=0;r<8;r++){
+    for(let c=0;c<8;c++){
+      const sq = document.createElement('div');
+      sq.className = 'square ' + ((r+c)%2===0 ? 'light' : 'dark');
+      sq.dataset.row = r;
+      sq.dataset.col = c;
+
+      const piece = board[r][c];
+      if(piece){
+        sq.textContent = PIECES[piece];
+        sq.classList.add(isWhite(piece) ? 'piece-white' : 'piece-black');
+      }
+
+      if(selected && selected.row===r && selected.col===c){
+        sq.classList.add('selected');
+      }
+
+      if(legalMoves){
+        const m = legalMoves.find(([mr,mc]) => mr===r && mc===c);
+        if(m){
+          sq.classList.add(board[r][c] ? 'capture' : 'move');
+        }
+      }
+
+      if(kpos && kpos[0]===r && kpos[1]===c){
+        sq.classList.add('check');
+      }
+
+      sq.addEventListener('click', onSquareClick);
+      boardEl.appendChild(sq);
+    }
+  }
+}
+
+function posKotak(r, c){
+  return { x: c*60, y: r*60 };
+}
+
+function animasiPindah(fr, fc, tr, tc, pieceChar, callback){
+  const floating = document.createElement('div');
+  floating.className = 'floating-piece ' + (isWhite(pieceChar) ? 'piece-white' : 'piece-black');
+  floating.textContent = PIECES[pieceChar];
+  const start = posKotak(fr, fc);
+  const end   = posKotak(tr, tc);
+  floating.style.transform = `translate(${start.x}px, ${start.y}px)`;
+  boardEl.appendChild(floating);
+
+  floating.getBoundingClientRect();
+  floating.style.transform = `translate(${end.x}px, ${end.y}px)`;
+
+  let selesai = false;
+  const akhiri = () => {
+    if(selesai) return;
+    selesai = true;
+    floating.remove();
+    callback();
+  };
+  floating.addEventListener('transitionend', akhiri);
+  setTimeout(akhiri, 320);
+}
+
+function jalankanLangkah(fr, fc, tr, tc, lanjut){
+  const piece   = board[fr][fc];
+  const adaMakan = !!board[tr][tc];
+
+  board[fr][fc] = '';
+  render();
+
+  animasiPindah(fr, fc, tr, tc, piece, () => {
+    let final = piece;
+    if(piece.toLowerCase()==='p' && (tr===0 || tr===7)){
+      final = colorOf(piece)==='w' ? 'Q' : 'q';
+    }
+    board[tr][tc] = final;
+
+    turn = (turn==='w') ? 'b' : 'w';
+    selected = null;
+    legalMoves = null;
+    render();
+
+    const lawan = turn;
+    const skak  = inCheck(board, lawan);
+    const habis = allLegalMoves(board, lawan).length === 0;
+
+    if(habis && skak){
+      sndMate();
+      gameOver = true;
+      const pemenang = (lawan==='w') ? 'Hitam' : 'Putih';
+      statusEl.textContent = `Skakmat! ${pemenang} menang 🎉`;
+      return;
+    }
+    if(habis && !skak){
+      sndMate();
+      gameOver = true;
+      statusEl.textContent = 'Remis (stalemate) — tidak ada langkah legal.';
+      return;
+    }
+    if(skak){
+      sndCheck();
+      statusEl.textContent = (lawan==='w' ? 'Putih' : 'Hitam') + ' dalam keadaan SKAK!';
+    } else {
+      if(adaMakan) sndCapture(); else sndMove();
+      statusEl.textContent = 'Giliran: ' + (turn==='w' ? 'Putih' : 'Hitam');
+    }
+
+    if(lanjut) lanjut();
+  });
+}
+
+function onSquareClick(e){
+  if(gameOver || busy) return;
+  if(turn !== 'w') return;
+
+  initAudio();
+
+  const r = +e.currentTarget.dataset.row;
+  const c = +e.currentTarget.dataset.col;
+  const piece = board[r][c];
+
+  if(selected){
+    const sah = legalMoves && legalMoves.some(([mr,mc]) => mr===r && mc===c);
+    if(sah){
+      const fr = selected.row, fc = selected.col;
+      busy = true;
+      jalankanLangkah(fr, fc, r, c, () => {
+        if(!gameOver){
+          setTimeout(giliranBot, 350);
+        } else {
+          busy = false;
+        }
+      });
+      return;
+    }
+    if(piece && colorOf(piece)==='w'){
+      selected = { row:r, col:c };
+      legalMoves = legalMovesFor(board, r, c);
+      render();
+      return;
+    }
+    selected = null;
+    legalMoves = null;
+    render();
+    return;
+  }
+
+  if(piece && colorOf(piece)==='w'){
+    selected = { row:r, col:c };
+    legalMoves = legalMovesFor(board, r, c);
+    render();
+  }
+}
+
+function giliranBot(){
+  if(gameOver){ busy = false; return; }
+
+  const mv = langkahBot();
+  if(!mv){ busy = false; return; }
+
+  const [fr,fc] = mv.from, [tr,tc] = mv.to;
+  jalankanLangkah(fr, fc, tr, tc, () => {
+    busy = false;
+  });
+}
+
+function initGame(){
+  board = cloneBoard(START);
+  turn = 'w';
+  selected = null;
+  legalMoves = null;
+  gameOver = false;
+  busy = false;
+  statusEl.textContent = 'Giliran: Putih';
+  render();
+}
+
+resetBtn.addEventListener('click', initGame);
+
+initGame();
+</script>
+</body>
+</html>
